@@ -82,7 +82,7 @@
 <body>
 <header>
   <h1><span class="logo">🦀</span>ナギちゃん競艇予想</h1>
-  <div class="tag">公式データ自動で取ってきて、潮とデータで艇を採点したるで🦀</div>
+  <div class="tag">公式データ自動で取ってきて、艇を採点して潮もチェックしたるで🦀</div>
 </header>
 
 <!-- 自動取得 -->
@@ -121,7 +121,7 @@
 
 <div class="foot">
   ※ 参考用やで。舟券は自己責任で頼むわ🦀　データ提供：Boatrace Open API<br>
-  海水場17場は潮の満ち引きで評価を補正する凪仕様　採点モデル v2（2026-07-07 展示・ST強化）
+  海水場は潮の満ち引きも表示する凪仕様　採点モデル v2.7（2026-12-02 的中率重視に変更）
 </div>
 
 <script>
@@ -140,7 +140,15 @@ const SONTAKU_ON=false;
 // → v2.5=2026-07-21試験導入(コース34%/展示38%/ST6%+チルト新規追加、1690Rで回収69.4%→92.5%)
 // → v2.6=2026-07-29試験導入(展示を固定基準→レース内相対順位に変更+チルト60%→10%、3480Rで回収77.8%→88.4%)
 // v1/v2/v2.5/v2.6はデータが貯まるごとに随時再検証する方針。SONTAKU_ONは変更なし。
-const MODEL_VER='v2.6';
+// → v2.7=2026-12-02 方針を「回収率最優先」から「的中率最優先」に切り替え(田中の判断)。v2.6・直前情報あり18,751R(7/29〜12/02)で
+//   前半で重みを決め後半で確認(逆方向も)、上位3艇ボックスの的中率が 全場 15.7%→22.5%(後半)・海水場 16.0%→22.7%(後半)。
+//   回収率は全期間 74.0%→72.8% とほぼ横ばい(どちらも100%未満)。展示を軽く・級とモーターを重くした。
+//   潮補正・気象補正は点数から外し、表示のみ残した(潮・気象補正ありのv2.6は補正なしより的中率がわずかに低かった: 海水場15.5% vs 15.9%)。
+const MODEL_VER='v2.7';
+// v2.7の「買い/見送り」の目安: 3番手と4番手のスコア差がこれ以上なら「買い」。
+// ボックス6点は上位3艇が全員3着以内に入るかの勝負なので、1位と2位の差ではなく3番手と4番手の差が的中率と強く連動する
+// (1位と2位の差は的中率とほぼ無関係だった)。8点以上に絞ると全期間で対象26%・的中29.5%・回収76.7%(全場)。
+const BUY_GAP34=8;
 
 // 2026-07-14: boatraceopenapiが出走表/直前情報/結果を1本にまとめた新API(v1)に移行。旧programs/v2・previews/v2は直前情報が空になる不具合が発生したため乗り換えた。
 const API_URL="https://boatraceopenapi.github.io/api/v1/today.json";
@@ -391,25 +399,20 @@ function scoreBoats(boats,race){
         else if(gap>0){ sontaku=-3; } }
     }
 
-    // 9. 気象補正（強風はイン信頼度を下げ、荒れ＝外も狙える）
-    let weather=0;
-    if(strongWind){ if(b.course<=2){ weather=-6; } else if(b.course>=4){ weather=6; } }
+    // 9. 強風（v2.7で点数への補正はやめ、注意の表示だけ残す）
+    if(strongWind){ if(b.course<=2) chips.push(['強風でイン注意','warn']); else if(b.course>=4) chips.push(['強風で外も一考','warn']); }
 
-    // 10. 潮補正（宮島など海水場。満ち=イン有利／引き=センター・まくり有利）
-    let tideAdj=0;
+    // 10. 潮（v2.7で点数への補正はやめ、表示だけ残す。満ち=イン有利／引き=センター・まくり有利と言われる）
     if(race.tide && race.tide.slope!=null){
-      const mag=clamp(race.tide.slope/60,-1,1)*8;   // 満ち=+, 引き=-
-      tideAdj = (b.course<=2) ? mag : -mag*0.8;       // イン勢は満ちで＋／センター外勢は引きで＋
-      if(race.tide.slope<=-15){ if(b.course>=3) chips.push(['引き潮で攻め有利','good']); else chips.push(['引き潮はイン不利','warn']); }
-      else if(race.tide.slope>=15){ if(b.course<=2) chips.push(['満ち潮でイン有利','good']); else if(b.course>=4) chips.push(['満ち潮は外不利','warn']); }
+      if(race.tide.slope<=-15){ if(b.course>=3) chips.push(['引き潮(攻め有利とされる)','warn']); else chips.push(['引き潮(インに不利とされる)','warn']); }
+      else if(race.tide.slope>=15){ if(b.course<=2) chips.push(['満ち潮(イン有利とされる)','warn']); else if(b.course>=4) chips.push(['満ち潮(外に不利とされる)','warn']); }
     }
 
-    // 重み付け合計 ★v2.6(2026-07-29試験導入): 3480R(6/27-7/28)で展示のレース内相対順位化+チルト60%→10%を
-    // TRAIN/TESTを両方向入れ替えて検証、v2.5実績(回収77.8%)を一貫して上回った(回収88.4%、的中率は21.6%→17.6%に低下)。
-    // 旧v2.5配分(参考): tiltScore*0.60(展示は固定基準6.60-6.95秒)
+    // 重み付け合計 ★v2.7(2026-12-02): 的中率最優先。18,751R(7/29〜12/02)で前半/後半を両方向入れ替えて検証。
+    // 旧v2.6配分(参考、回収率最優先): course*0.34+cls*0.14+local*0.15+motor*0.15+ex*0.38+st*0.06+tilt*0.10 +気象補正+潮補正
     // 旧v2配分(参考): courseScore*0.172+clsScore*0.141+localScore*0.125+motorScore*0.125+exScore*0.219+stScore*0.157
-    const raw = courseScore*0.34 + clsScore*0.14 + localScore*0.15 + motorScore*0.15
-              + exScore*0.38 + stScore*0.06 + tiltScore*0.10 + sontaku + weather + tideAdj;
+    const raw = courseScore*0.34 + clsScore*0.30 + localScore*0.13 + motorScore*0.22
+              + exScore*0.08 + stScore*0.02 + tiltScore*0.05 + sontaku;
     b.score=Math.max(1,raw);
     b.chips=chips;
   });
@@ -429,19 +432,14 @@ function perm3(firsts,seconds,thirds){
 }
 function makePicks(ranked){
   const n=ranked.map(b=>b.no);
-  const A=n[0],B=n[1],C=n[2],D=n[3];
-  const gap12=ranked[0].pct-ranked[1].pct;   // 本命の抜け具合
-  const gap14=ranked[0].pct-ranked[3].pct;   // 上位4艇の広がり
-
-  const aOut=ranked[0].course>=4;   // 本命がアウト(4-6コース)
+  const A=n[0],B=n[1],C=n[2];
   // 買い目は全パターン「上位3艇ボックス6点」で統一（頭固定は本命取りこぼしで全滅するので回避＝競艇セオリー）
   const combos=perm3([A,B,C],[A,B,C],[A,B,C]);       // 上位3艇ボックス → 6点
-  // 判定バッジは「どれだけ堅いレースか」の目安として残す
-  let level,label;
-  if(!aOut && gap12>=12 && gap14>=22){ level='rock'; label='🔒 堅い'; }
-  else if(aOut || gap12<=4){ level='rough'; label=aOut?'🌊 アウト本命':'🌊 荒れ注意'; }
-  else { level='normal'; label='⚖️ 中穴'; }
-  return {level,label,combos};
+  // v2.7: 「買い/見送り」の目安は3番手と4番手のスコア差(点数そのものの差。pctではない)
+  const gap34=ranked.length>=4 ? ranked[2].score-ranked[3].score : 99;
+  const level = gap34>=BUY_GAP34 ? 'buy' : 'skip';
+  const label = level==='buy' ? '🎯 買い' : '⏸ 見送り推奨';
+  return {level,label,combos,gap34:Math.round(gap34*10)/10};
 }
 
 /* ===== 描画 ===== */
@@ -483,11 +481,13 @@ function render(ranked,race){
   html+='<div class="sec-title">予想結果</div>';
   const h=ranked[0],t=ranked[1],a=ranked[2];
   const pk=makePicks(ranked);
-  const cls={rock:'good',normal:'warn',rough:'bad'}[pk.level];
+  const cls={buy:'good',skip:'bad'}[pk.level]||'warn';
+  const noPv = race && !race.hasPreview;
   html+=`<div class="card pick"><div class="verdict">
     本命 <b>${h.no}号艇 ${h.name}</b>／対抗 <b>${t.no}号艇 ${t.name}</b>／押さえ <b>${a.no}号艇 ${a.name}</b><br>
     <div style="margin-top:8px"><span class="chip ${cls}">${pk.label}</span>
       <span class="muted">3連単 ${pk.combos.length}点（${pk.combos.length*100}円）</span></div>
+    <div class="muted" style="margin-top:6px">3番手と4番手の点数差 <b>${pk.gap34}点</b>（${BUY_GAP34}点以上なら「買い」。差が大きいほど上位3艇が3着以内にそろいやすい）${noPv?'<br>⚠️ 直前情報(展示)がまだ無いので、この判定は参考程度。展示が出てから見直してな':''}</div>
     <div class="chips" style="margin-top:8px">
       ${pk.combos.map(c=>`<span class="chip">${c}</span>`).join('')}
     </div>
@@ -510,11 +510,12 @@ function render(ranked,race){
   });
 
   html+=`<details><summary>採点の仕組み</summary><div class="muted" style="margin-top:8px">
-    展示タイム38%（このレース内での相対順位で評価）・コース34%・級別14%・当地2連率15%・モーター2連率15%・ST6%・チルト調整量10%を合計し、気象補正と潮補正を加減点（v2.6、2026-07-29試験導入。3480Rの実データでTRAIN/TESTを両方向入れ替えて検証、展示を固定基準からレース内相対順位に変更しチルトの重みを縮小）。
-    展示タイム・ST・チルトは予想のたびに取得した最新値を使用。F持ちは慎重スタート想定で減点。強風時はイン信頼度を下げ外を見直す。
+    コース34%・級別30%・モーター2連率22%・当地2連率13%・展示タイム8%（このレース内での相対順位で評価）・チルト調整量5%・ST2%を合計（v2.7、2026-12-02導入。的中率を最優先に、18,751Rの実データで前半/後半を両方向入れ替えて検証）。
+    上位3艇のボックス6点を買い目にし、3番手と4番手の点数差が8点以上なら「買い」、それ未満なら「見送り推奨」。
+    展示タイム・ST・チルトは予想のたびに取得した最新値を使用。F持ちは慎重スタート想定で減点。
+    強風・潮（満ち引き）は参考として表示するだけで、点数には入れていない（データで確かめた結果、点数に入れても的中率が上がらなかったため）。
     ※忖度補正(田中理論)は現在オフ。同期ダブルボスで外枠を持ち上げすぎる裏目が出たため停止中。
-    宮島など海水場は潮補正あり：満ち潮はイン有利、引き潮はセンター・まくり有利として動的に評価を変える。
-    ※v1/v2/v2.5/v2.6はデータが貯まるごとに随時再検証していく方針（今は試験導入段階）。
+    ※v2.6までは回収率を最優先にした重み。データが貯まるごとに随時再検証していく方針。
   </div></details>`;
 
   $('result').innerHTML=html;
@@ -594,7 +595,7 @@ function recordBet(){
   logs.unshift({
     id:Date.now(), date, sid, rno, stadium,
     model:MODEL_VER,   // どの採点モデルの予想か(新旧モデルの成績比較用)
-    level:pk.level, label:pk.label, combos:pk.combos,
+    level:pk.level, label:pk.label, combos:pk.combos, gap34:pk.gap34,
     top3:[ranked[0].no,ranked[1].no,ranked[2].no],
     invest:pk.combos.length*100,
     hasPreview:(race&&race.hasPreview)||false,   // 展示・ST込みの本物の予想か
