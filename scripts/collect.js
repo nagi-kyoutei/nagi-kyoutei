@@ -20,7 +20,10 @@ const SONTAKU_ON=false;
 // ②その上でチルトの重みを60%→10%に下げると、さらに両方向で改善(相対展示と情報が重複していたため)。
 // 「展示順位-モーター順位」等の追加案は計算ミスで一時的に有望に見えたが、修正後は効果なしと判明し不採用。
 // 全期間確定: v2.5(回収77.8%) → v2.6(回収88.4%、的中率は21.6%→17.6%に低下=回収率とのトレードオフ)。
-const MODEL_VER='v2.6';
+// 2026-12-02: v2.7に変更(的中率最優先。級・モーターを重く、展示を軽く。潮・気象補正は点数から外した)。
+const MODEL_VER='v2.7';
+// 「買い/見送り」の目安: 3番手と4番手の点数差がこれ以上なら「買い」(全期間で対象26%・的中29.5%・回収76.7%、全場)
+const BUY_GAP34=8;
 
 // 2026-07-14: boatraceopenapiが出走表/直前情報/結果を1本にまとめた新API(v1)に移行。旧programs/v2・previews/v2は直前情報が空になる不具合が発生したため乗り換えた。
 const API_URL="https://boatraceopenapi.github.io/api/v1/today.json";
@@ -145,19 +148,13 @@ function scoreBoats(boats,race){
       else { const gap=b.ki-bossKi; if(gap>=20){ sontaku=-8; } else if(gap>0){ sontaku=-3; } }
     }
 
-    let weather=0;
-    if(strongWind){ if(b.course<=2){ weather=-6; } else if(b.course>=4){ weather=6; } }
-
-    let tideAdj=0;
-    if(race.tide && race.tide.slope!=null){
-      const mag=clamp(race.tide.slope/60,-1,1)*8;
-      tideAdj = (b.course<=2) ? mag : -mag*0.8;
-    }
-
-    // v2.6配分(2026-07-29試験導入): コース34%・級別14%・当地15%・モーター15%・展示38%(相対順位)・ST6%・チルト10%。
-    // 3480Rの実データで両方向検証済み(v2.5=回収77.8% → v2.6=回収88.4%、的中率は21.6%→17.6%に低下)。
-    const raw = courseScore*0.34 + clsScore*0.14 + localScore*0.15 + motorScore*0.15
-              + exScore*0.38 + stScore*0.06 + tiltScore*0.10 + sontaku + weather + tideAdj;
+    // v2.7(2026-12-02): 的中率最優先に方針変更。気象補正・潮補正は点数から外した
+    // (v2.6で補正ありは補正なしより的中率がわずかに低かった: 海水場15.5% vs 15.9%)。潮位はレコードのtide欄に引き続き記録する。
+    // 旧v2.6配分(参考、回収率最優先): course*0.34+cls*0.14+local*0.15+motor*0.15+ex*0.38+st*0.06+tilt*0.10 +気象補正+潮補正
+    // v2.7配分: 18,751R(7/29〜12/02)で前半/後半を両方向入れ替えて検証。上位3艇ボックスの的中率 全場15.7%→22.5%(後半)、
+    // 回収率は全期間74.0%→72.8%。snapshotに元データを全部残しているので、v2.6の点数も後から再計算できる。
+    const raw = courseScore*0.34 + clsScore*0.30 + localScore*0.13 + motorScore*0.22
+              + exScore*0.08 + stScore*0.02 + tiltScore*0.05 + sontaku;
     b.score=Math.max(1,raw);
   });
 
@@ -176,16 +173,13 @@ function perm3(firsts,seconds,thirds){
 
 function makePicks(ranked){
   const n=ranked.map(b=>b.no);
-  const A=n[0],B=n[1],C=n[2],D=n[3];
-  const gap12=ranked[0].pct-ranked[1].pct;
-  const gap14=ranked[0].pct-ranked[3].pct;
-  const aOut=ranked[0].course>=4;
+  const A=n[0],B=n[1],C=n[2];
   const combos=perm3([A,B,C],[A,B,C],[A,B,C]);
-  let level,label;
-  if(!aOut && gap12>=12 && gap14>=22){ level='rock'; label='🔒 堅い'; }
-  else if(aOut || gap12<=4){ level='rough'; label=aOut?'🌊 アウト本命':'🌊 荒れ注意'; }
-  else { level='normal'; label='⚖️ 中穴'; }
-  return {level,label,combos};
+  // v2.7: 3番手と4番手の点数差(scoreの差。pctではない)が8点以上なら「買い」
+  const gap34=ranked.length>=4 ? ranked[2].score-ranked[3].score : 99;
+  const level = gap34>=BUY_GAP34 ? 'buy' : 'skip';
+  const label = level==='buy' ? '🎯 買い' : '⏸ 見送り推奨';
+  return {level,label,combos,gap34:Math.round(gap34*10)/10};
 }
 
 async function main(){
@@ -196,6 +190,7 @@ async function main(){
 
   const out=[];
   let aT=0,aH=0,aI=0,aR=0;
+  let bT=0,bH=0; // v2.7: 「買い」判定のレースだけの成績
   const statBySt={};
   let date=null;
 
@@ -286,6 +281,7 @@ async function main(){
       boatsToArray(result.racers).forEach(b=>{ if(b.place_number) fullPlaces[b.place_number]=b.entry_number; });
 
       aT++; aI+=600; if(hit){aH++; aR+=payoff;}
+      if(pk.level==='buy'){ bT++; if(hit) bH++; }
       if(!statBySt[sid]) statBySt[sid]={t:0,h:0,i:0,r:0};
       statBySt[sid].t++; statBySt[sid].i+=600; if(hit){statBySt[sid].h++; statBySt[sid].r+=payoff;}
 
@@ -295,6 +291,7 @@ async function main(){
       out.push({
         sid, stadium:SNAME[sid], rno, hasPreview, model:MODEL_VER,
         top3:[ranked[0].no,ranked[1].no,ranked[2].no], combos:pk.combos,
+        level:pk.level, gap34:pk.gap34, // v2.7: 「買い/見送り」の判定と、その根拠の3番手-4番手の点数差
         tide:tide?tide.label:null, tideError: tideError||undefined, result:resultStr, hit, payoff,
         excludeFlag: excludeFlag||undefined, excludeReasons: excludeFlag?excludeReasons:undefined,
         fullResult: fullPlaces, // {1:艇番,2:艇番,...,6:艇番}
@@ -318,6 +315,7 @@ async function main(){
   }
 
   console.log(`確定 ${aT}R  的中 ${aH}件(${aT?Math.round(aH/aT*100):0}%)  回収率 ${aI?Math.round(aR/aI*100):0}%`);
+  console.log(`  うち「買い」判定 ${bT}R  的中 ${bH}件(${bT?Math.round(bH/bT*100):0}%)`);
   if(tideFailedKeys.size){
     console.error(`⚠️潮位取得失敗(リトライ後も): ${[...tideFailedKeys].join(', ')}`);
   }
